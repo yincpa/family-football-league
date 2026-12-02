@@ -322,6 +322,16 @@ def build_weekly_pool(season, max_week=MAX_WEEK):
 
     pool = pd.concat([offense_pool, dst_pool], ignore_index=True)
 
+    # Which weeks this pool actually has REAL nflverse stats for, captured
+    # right now -- before the 0-point preview/shell rows get merged in
+    # below, which would otherwise make it look like every week has real
+    # data. compute_weekly_awards uses this to make sure it never computes
+    # an award off placeholder 0-point rows (see the big comment there for
+    # the incident this caused). Cast to plain Python ints so a later
+    # `week in weeks_with_real_stats` check (against a plain int from
+    # main()'s `range(...)`) behaves exactly as expected.
+    weeks_with_real_stats = {int(w) for w in pool["week"].unique()}
+
     # Attach this week's official injury designation (Out/Doubtful/
     # Questionable, or NaN) by (player_id, week) -- see fetch_injury_status
     # above. DST rows and any player with no designation just get NaN,
@@ -360,7 +370,7 @@ def build_weekly_pool(season, max_week=MAX_WEEK):
     # game(s). compute_weekly_awards needs the real full-week schedule to
     # know whether the week is actually over.
     schedule = games[["season", "week", "kickoff"]].copy()
-    return pool, schedule
+    return pool, schedule, weeks_with_real_stats
 
 
 # ---------------------------------------------------------------------
@@ -671,7 +681,7 @@ def process_team(supabase, team_id, team_name, pool, prior_pool, now_utc):
         print(f"  auto-filled {team_name}: week(s) {newly_filled}")
 
 
-def compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc):
+def compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc, weeks_with_real_stats):
     """
     MVP of the Week: every team that started the NFL player (any position)
     who scored the most fantasy points that week -- more than one team can
@@ -681,17 +691,30 @@ def compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc):
     GM of the Week: every team with the highest raw lineup total that week
     (before bonuses), also multi-winner on an exact tie.
 
-    Only computed once the week is "final" -- deliberately NOT the same
-    thing as player_week_stats.game_final (which really means "this game
-    has *kicked off*", not "this game has *ended*" -- see
-    upsert_player_week_stats above). Awards need the real thing, so this
-    instead waits until every game in the week is at least 4 hours past its
-    own kickoff, a rough-but-reasonable stand-in for "the games are over"
-    given nflverse's files don't carry live in-progress state. Matches the
-    same kind of approximate, kickoff-based timing already used elsewhere
-    in this job (see process_team's week-gating comment above) -- a few
-    extra minutes' delay before an award appears is fine; an award flapping
-    to a different winner mid-game would not be.
+    Only computed once the week is "final." A week is final when BOTH:
+      (a) every game in it is at least 4 hours past its own kickoff (a
+          rough-but-reasonable stand-in for "the games are over," given
+          nflverse's files don't carry live in-progress state), AND
+      (b) nflverse has actually published real stats for that week yet
+          (week in weeks_with_real_stats -- see build_weekly_pool).
+
+    (b) was missing originally, and caused a real incident worth recording
+    here: if (a) becomes true before nflverse has finished publishing that
+    week's box scores, `pool` still has every player sitting at the 0-point
+    preseason/shell placeholder for that week. That makes every player tie
+    for the week's top score (so EVERY team that started anyone qualifies
+    for MVP) and every team tie for the top total at 0 (so EVERY team
+    qualifies for GM too) -- i.e. the whole league gets both bonuses in
+    error. Worse, because this function only *upserted* the (wrong, total)
+    set of winners and never deleted anything once a week was "final," that
+    bad result stuck around forever -- a later run with real stats would
+    correctly award the true winners, but never cleaned up everyone else's
+    bogus bonus. That's exactly what happened: effectively every team ended
+    up with a phantom MVP+GM bonus in effectively every week. Fixed two
+    ways: the (b) check above stops it from ever computing off placeholder
+    data again, and the delete-then-upsert reconciliation below makes every
+    run fully self-correcting regardless of what an earlier (even broken)
+    run left behind.
 
     Deliberately checks `schedule` (the full season schedule, every game
     listed up front) for the week's last kickoff, NOT pool["kickoff"] --
@@ -705,10 +728,9 @@ def compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc):
     weeks ago -- upserts on (team_id, season, week, award_type), so a
     once-final week just gets silently re-written with the same values.
     While a week is NOT yet final, this also deletes any award rows already
-    sitting there for it -- self-healing against exactly the bug described
-    above, so a previously-premature award clears itself on the next run
-    instead of sitting there misleading everyone until the real winner is
-    decided.
+    sitting there for it -- self-healing against a premature award, so one
+    clears itself on the next run instead of sitting there misleading
+    everyone until the real winner is decided.
     """
     pool_week = pool[pool["week"] == week]
     if pool_week.empty:
@@ -721,7 +743,8 @@ def compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc):
 
     week_schedule = schedule[schedule["week"] == week]
     kickoffs = week_schedule["kickoff"].dropna()
-    is_final = not kickoffs.empty and now_utc >= kickoffs.max() + pd.Timedelta(hours=4)
+    kickoff_based_final = not kickoffs.empty and now_utc >= kickoffs.max() + pd.Timedelta(hours=4)
+    is_final = kickoff_based_final and week in weeks_with_real_stats
     if not is_final:
         run(
             supabase.table("weekly_awards")
@@ -730,7 +753,7 @@ def compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc):
             .eq("week", week)
             .in_("team_id", team_ids)
         )
-        return  # this week's games aren't all over yet
+        return  # this week's games aren't over yet, or nflverse hasn't published real stats yet
 
     top_score = pool_week["fantasy_points"].max()
     if pd.isna(top_score):
@@ -775,6 +798,37 @@ def compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc):
                 "award_type": "mvp", "bonus_points": BONUS_POINTS, "mvp_player_id": next(iter(matched)),
             })
 
+    # Reconcile rather than just upsert: remove any award row already
+    # sitting in the table for this league/week that ISN'T in the freshly
+    # computed set, so a team that got an award in error on some earlier
+    # run (see the incident described above) gets automatically cleaned up
+    # rather than keeping a stale bonus forever. Delete first, then upsert
+    # -- this also naturally handles a tie shrinking (fewer winners than a
+    # previous recompute found) on its own.
+    current_keys = {(r["team_id"], r["award_type"]) for r in award_rows}
+    existing_awards = run(
+        supabase.table("weekly_awards")
+        .select("team_id, award_type")
+        .eq("season", SEASON)
+        .eq("week", week)
+        .in_("team_id", team_ids)
+    ).data
+    stale = [
+        r for r in (existing_awards or [])
+        if (r["team_id"], r["award_type"]) not in current_keys
+    ]
+    for r in stale:
+        run(
+            supabase.table("weekly_awards")
+            .delete()
+            .eq("season", SEASON)
+            .eq("week", week)
+            .eq("team_id", r["team_id"])
+            .eq("award_type", r["award_type"])
+        )
+    if stale:
+        print(f"  week {week}: cleaned up {len(stale)} stale/incorrect award row(s) (league {league_id})")
+
     if award_rows:
         upsert_in_batches(supabase, "weekly_awards", award_rows, on_conflict="team_id,season,week,award_type")
         print(f"  week {week} awards: {len(award_rows)} row(s) (league {league_id})")
@@ -788,7 +842,7 @@ def main():
     print(f"Fetching fresh nflverse data for season {SEASON}...")
     preseason = False
     try:
-        pool, schedule = build_weekly_pool(SEASON, max_week=MAX_WEEK)
+        pool, schedule, weeks_with_real_stats = build_weekly_pool(SEASON, max_week=MAX_WEEK)
     except Exception as e:
         # Most likely cause: nflverse hasn't published this season's real
         # stats file yet because Week 1 hasn't been played. Before giving
@@ -806,7 +860,8 @@ def main():
             print("Preseason roster preview came back empty. Nothing to do.")
             return
         preseason = True
-    prior_pool, _ = build_weekly_pool(SEASON - 1, max_week=MAX_WEEK)
+        weeks_with_real_stats = set()  # nothing is real yet -- every week is still a preview
+    prior_pool, _, _ = build_weekly_pool(SEASON - 1, max_week=MAX_WEEK)
 
     n_players = upsert_nfl_players(supabase, pool)
     n_stats = upsert_player_week_stats(supabase, pool)
@@ -828,7 +883,7 @@ def main():
     print("Checking weekly awards...")
     for league_id in league_ids:
         for week in range(1, MAX_WEEK + 1):
-            compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc)
+            compute_weekly_awards(supabase, league_id, week, pool, schedule, now_utc, weeks_with_real_stats)
 
     print("Done.")
 
